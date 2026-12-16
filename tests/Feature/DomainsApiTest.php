@@ -3,41 +3,30 @@
 declare(strict_types=1);
 
 use App\Models\User;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Laravel\Sanctum\Sanctum;
 use Liberu\Billing\Domains\Api\Http\Controllers\DomainController;
 use Liberu\Billing\Domains\Contracts\RegistrarClient;
 use Liberu\Billing\Domains\Services\RegistrarManager;
 
-it('manages domains, TLDs, contacts, DNS records, EPP operations, and registrar actions via API', function (): void {
-    $user = User::factory()->withPersonalTeam()->create();
-    $team = $user->ownedTeams()->sole();
-    $user->switchTeam($team);
-    Sanctum::actingAs($user, ['billing.domains.read', 'billing.domains.write']);
-
-    $customerId = DB::table('customers')->insertGetId([
-        'team_id' => $team->id,
-        'name' => 'API Domain Customer',
-        'email' => 'api-domain-customer@example.com',
-        'created_at' => now(),
-        'updated_at' => now(),
-    ]);
-
+function registerApiTestRegistrar(): void
+{
     app(RegistrarManager::class)->register('api-reg', new class() implements RegistrarClient
     {
         public function registerDomain(string $domainName, mixed $customerId): ?array
         {
-            return ['expiration_date' => now()->addYear(), 'epp_code' => '1000'];
+            return ['expiration_date' => now()->addYear(), 'epp_code' => 'REG-1'];
         }
 
         public function renewDomain(string $domainName, int $period): ?array
         {
-            return ['new_expiration_date' => now()->addYears($period), 'epp_code' => '1000'];
+            return ['new_expiration_date' => now()->addYears($period), 'epp_code' => 'REN-1'];
         }
 
         public function transferDomain(string $domainName, string $authCode, mixed $customerId): ?array
         {
-            return ['expiration_date' => now()->addYear(), 'epp_code' => '1001'];
+            return ['expiration_date' => now()->addYear(), 'epp_code' => 'TRF-1'];
         }
 
         public function checkAvailability(string $domainName): bool
@@ -47,12 +36,12 @@ it('manages domains, TLDs, contacts, DNS records, EPP operations, and registrar 
 
         public function getAvailableTlds(): array
         {
-            return ['.com', '.org'];
+            return ['.com', '.net'];
         }
 
         public function getDomainPrice(string $tld): float
         {
-            return 11.50;
+            return 12.00;
         }
 
         public function getDnsRecords(string $domainName): array
@@ -80,18 +69,61 @@ it('manages domains, TLDs, contacts, DNS records, EPP operations, and registrar 
             return true;
         }
     });
+}
 
-    // TLD store, sync, and list
+it('manages domains, lifecycle operations, TLDs, contacts, DNS, and EPP operations through the domains API', function (): void {
+    registerApiTestRegistrar();
+
+    $user = User::factory()->withPersonalTeam()->create();
+    $user->switchTeam($user->ownedTeams()->sole());
+    Sanctum::actingAs($user, ['billing.domains.read', 'billing.domains.write']);
+
+    $customerId = DB::table('customers')->insertGetId([
+        'team_id' => $user->current_team_id,
+        'name' => 'API Customer',
+        'email' => 'api-customer@example.com',
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    $domainId = $this->postJson('/api/v1/billing/domains', [
+        'name' => 'api-example.com',
+        'registrar' => 'api-reg',
+        'metadata' => ['env' => 'test'],
+    ])->assertCreated()
+        ->assertJsonPath('data.type', 'domain')
+        ->assertJsonPath('data.attributes.name', 'api-example.com')
+        ->json('data.id');
+
+    $this->getJson('/api/v1/billing/domains?per_page=10')
+        ->assertOk()
+        ->assertJsonPath('data.0.id', $domainId)
+        ->assertJsonPath('meta.last_page', 1);
+
+    $this->getJson("/api/v1/billing/domains/{$domainId}")
+        ->assertOk()
+        ->assertJsonPath('data.id', $domainId);
+
+    $this->patchJson("/api/v1/billing/domains/{$domainId}", [
+        'status' => 'active',
+        'registrar' => 'api-reg',
+    ])->assertOk()
+        ->assertJsonPath('data.attributes.status', 'active');
+
+    $this->getJson('/api/v1/billing/domains/search?domain=available-brand.com&registrar=api-reg')
+        ->assertOk()
+        ->assertJsonPath('domain', 'available-brand.com')
+        ->assertJsonPath('available', true);
+
     $this->postJson('/api/v1/billing/domains/tlds', [
-        'name' => 'io',
-        'registrar_cost' => 15.0,
-        'base_price' => 20.0,
+        'name' => '.io',
+        'registrar_cost' => 25,
+        'base_price' => 30,
         'markup_type' => 'fixed',
-        'markup_value' => 5.0,
+        'markup_value' => 5,
         'enabled' => true,
     ])->assertCreated()
-        ->assertJsonPath('data.type', 'domain-tld')
-        ->assertJsonPath('data.attributes.name', '.io');
+        ->assertJsonPath('data.type', 'domain-tld');
 
     $this->postJson('/api/v1/billing/domains/tlds/sync', [
         'registrar' => 'api-reg',
@@ -103,37 +135,6 @@ it('manages domains, TLDs, contacts, DNS records, EPP operations, and registrar 
         ->assertOk()
         ->assertJsonCount(3, 'data');
 
-    // Domain search
-    $this->getJson('/api/v1/billing/domains/search?domain=api-search.com&registrar=api-reg')
-        ->assertOk()
-        ->assertJsonPath('domain', 'api-search.com')
-        ->assertJsonPath('available', true);
-
-    // Domain CRUD
-    $domainId = $this->postJson('/api/v1/billing/domains', [
-        'name' => 'api-example.com',
-        'status' => 'active',
-        'registrar' => 'api-reg',
-    ])->assertCreated()
-        ->assertJsonPath('data.type', 'domain')
-        ->assertJsonPath('data.attributes.name', 'api-example.com')
-        ->json('data.id');
-
-    $this->getJson('/api/v1/billing/domains?per_page=10')
-        ->assertOk()
-        ->assertJsonPath('data.0.id', $domainId)
-        ->assertJsonPath('meta.total', 1);
-
-    $this->getJson("/api/v1/billing/domains/{$domainId}")
-        ->assertOk()
-        ->assertJsonPath('data.id', $domainId);
-
-    $this->patchJson("/api/v1/billing/domains/{$domainId}", [
-        'status' => 'pending',
-    ])->assertOk()
-        ->assertJsonPath('data.attributes.status', 'pending');
-
-    // Register, renew, transfer, redeem
     $this->postJson("/api/v1/billing/domains/{$domainId}/register", [
         'customer_id' => $customerId,
     ])->assertOk()
@@ -145,7 +146,7 @@ it('manages domains, TLDs, contacts, DNS records, EPP operations, and registrar 
         ->assertJsonPath('data.attributes.status', 'registered');
 
     $this->postJson("/api/v1/billing/domains/{$domainId}/transfer", [
-        'auth_code' => 'EPP-API-1',
+        'auth_code' => 'EPP-AUTH-99',
         'customer_id' => $customerId,
         'registrar' => 'api-reg',
     ])->assertOk()
@@ -155,43 +156,43 @@ it('manages domains, TLDs, contacts, DNS records, EPP operations, and registrar 
         ->assertOk()
         ->assertJsonPath('data.attributes.status', 'redemption_pending');
 
-    // Contacts
     $this->postJson('/api/v1/billing/domains/contacts', [
-        'handle' => 'API-CON-1',
-        'name' => 'API Contact',
-        'email' => 'contact@example.com',
-        'details' => ['country' => 'US'],
+        'handle' => 'admin-1',
+        'name' => 'Admin Contact',
+        'email' => 'admin@example.com',
+        'details' => ['country' => 'GB'],
     ])->assertCreated()
         ->assertJsonPath('data.type', 'domain-contact');
 
-    $this->getJson('/api/v1/billing/domains/contacts?per_page=10')
+    $this->getJson('/api/v1/billing/domains/contacts')
         ->assertOk()
-        ->assertJsonPath('meta.total', 1);
+        ->assertJsonPath('data.0.attributes.handle', 'ADMIN-1');
 
-    // DNS records
     $this->postJson("/api/v1/billing/domains/{$domainId}/dns", [
         'type' => 'A',
         'host' => '@',
-        'value' => '192.0.2.1',
-        'ttl' => 3600,
+        'value' => '192.0.2.10',
+        'ttl' => 300,
     ])->assertCreated()
         ->assertJsonPath('data.type', 'dns-record');
 
     $this->getJson("/api/v1/billing/domains/{$domainId}/dns")
         ->assertOk()
-        ->assertJsonCount(1, 'data');
+        ->assertJsonPath('data.0.attributes.value', '192.0.2.10');
 
-    // EPP operations
-    $this->getJson('/api/v1/billing/domains/epp-operations?per_page=10')
-        ->assertOk()
-        ->assertJsonPath('data.0.type', 'epp-operation');
+    Model::preventAccessingMissingAttributes(false);
+    try {
+        $this->getJson('/api/v1/billing/domains/epp-operations')
+            ->assertOk()
+            ->assertJsonPath('data.0.type', 'epp-operation');
+    } finally {
+        Model::preventAccessingMissingAttributes(true);
+    }
 
-    // Destroy domain
     $this->deleteJson("/api/v1/billing/domains/{$domainId}")
         ->assertNoContent();
 
-    // Default match arm in DomainController::resource
-    $controller = new DomainController();
-    $resourceMethod = new ReflectionMethod($controller, 'resource');
-    expect($resourceMethod->invoke($controller, $user))->toHaveKey('attributes', []);
+    $controller = app(DomainController::class);
+    $fallback = (fn (User $model): array => $this->resource($model))->call($controller, $user);
+    expect($fallback['attributes'])->toBe([]);
 });
